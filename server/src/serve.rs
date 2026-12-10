@@ -58,6 +58,13 @@ fn start() -> Result<(), (i32, String)> {
         return Err(setup("no access key yet - run: amber-server setup".into()));
     }
     let dirs = Dirs::real();
+    if let Some(up) = &config.upstream {
+        let key = crate::upstream::load_key(&crate::upstream::key_path())
+            .ok_or_else(|| setup("the upstream has no API key - run: amber-server upstream key".into()))?;
+        let name = crate::upstream::service_name(&up.url);
+        log(format!("recognition {} and cleanup {} via {name}", up.speech, up.cleanup.as_deref().unwrap_or("off")));
+        return listen(&config, &dirs, upstream_hooks(&config, up, &key), None);
+    }
     let speech = local::model(&config.speech).filter(|m| model_ready(&dirs.speech, m));
     if speech.is_none() {
         return Err(setup(format!("the speech model {} is not downloaded - run: amber-server setup", config.speech)));
@@ -65,6 +72,11 @@ fn start() -> Result<(), (i32, String)> {
     let gpu = crate::catalog::machine(&config).gpu;
     let cleanup = cleanup_for(&config, &dirs, || crate::catalog::ensure_llama(&dirs.data, gpu));
     let hooks = hooks(&config, &dirs, cleanup.clone());
+    listen(&config, &dirs, hooks, cleanup)
+}
+
+/// Serves [hooks] on the config's port; [cleanup]'s default model is loaded right away.
+fn listen(config: &Config, dirs: &Dirs, hooks: Hooks, cleanup: Option<Arc<Cleanup>>) -> Result<(), (i32, String)> {
     match api::start_with(SocketAddr::from(([0, 0, 0, 0], config.port)), hooks, Limits::default()) {
         Ok(_server) => {
             // The server runs on its own threads for as long as the process lives.
@@ -73,7 +85,7 @@ fn start() -> Result<(), (i32, String)> {
             if config.tunnel {
                 crate::tunnel::keep_running(config.port, dirs.data.clone(), log);
             }
-            if let (Some(c), Some(id)) = (cleanup, config.cleanup.clone()) {
+            if let (Some(c), Some(id)) = (cleanup, config.cleanup.clone().filter(|_| config.upstream.is_none())) {
                 // Loaded now: the phone gives up on a cleanup after 12 s, a load can take longer.
                 std::thread::spawn(move || match c.warm(&id) {
                     Ok(()) => log(format!("cleanup model {id} ready")),
@@ -112,8 +124,6 @@ pub fn hooks(config: &Config, dirs: &Dirs, cleanup: Option<Arc<Cleanup>>) -> Hoo
     let speech = Arc::new(Speech::new(dirs.speech.clone(), config.threads, gpu));
     let (keys, default_speech, default_cleanup) = (config.keys.clone(), config.speech.clone(), config.cleanup.clone());
     let (language, vocabulary) = (config.language.clone(), config.vocabulary.clone());
-    let rules = config.rules;
-    let rules_language = (config.language != "auto").then(|| config.language.clone());
     let list = model_list(config, dirs, gpu, cleanup.is_some());
     Hooks {
         service: "amber-server",
@@ -124,17 +134,7 @@ pub fn hooks(config: &Config, dirs: &Dirs, cleanup: Option<Arc<Cleanup>>) -> Hoo
             Ok(Box::new(WithDefaults { inner, language: language.clone(), vocabulary: vocabulary.clone() }) as Box<dyn Transcriber>)
         }),
         models: Arc::new(move || list.clone()),
-        tidy: Arc::new(move |text| {
-            by_rule(
-                &text,
-                Rules {
-                    fillers: rules.fillers,
-                    spoken_punctuation: rules.spoken_punctuation,
-                    german_commas: rules.german_commas,
-                    language: rules_language.as_deref(),
-                },
-            )
-        }),
+        tidy: tidy(config),
         record: Arc::new(|_, _, _| {}),
         chat: Arc::new(move |request| match (&cleanup, &default_cleanup) {
             (Some(c), Some(default)) => c.answer(request, default),
@@ -142,6 +142,44 @@ pub fn hooks(config: &Config, dirs: &Dirs, cleanup: Option<Arc<Cleanup>>) -> Hoo
         }),
         log: Arc::new(log),
     }
+}
+
+/// The same as [hooks], but recognition and cleanup by the service upstream, with its [key].
+pub fn upstream_hooks(config: &Config, up: &crate::upstream::UpstreamConfig, key: &str) -> Hooks {
+    let (keys, language, vocabulary) = (config.keys.clone(), config.language.clone(), config.vocabulary.clone());
+    let (up_engine, key_engine) = (up.clone(), key.to_string());
+    let list = crate::upstream::model_list(up);
+    Hooks {
+        service: "amber-server",
+        version: env!("CARGO_PKG_VERSION"),
+        keys: Arc::new(move || keys.clone()),
+        engine: Arc::new(move |_requested| {
+            let inner = crate::upstream::engine(&up_engine, &key_engine);
+            Ok(Box::new(WithDefaults { inner, language: language.clone(), vocabulary: vocabulary.clone() }) as Box<dyn Transcriber>)
+        }),
+        models: Arc::new(move || list.clone()),
+        tidy: tidy(config),
+        record: Arc::new(|_, _, _| {}),
+        chat: crate::upstream::chat(up, key),
+        log: Arc::new(log),
+    }
+}
+
+/// The config's rules for a transcript: fillers, spoken punctuation, German commas.
+fn tidy(config: &Config) -> Arc<dyn Fn(String) -> String + Send + Sync> {
+    let rules = config.rules;
+    let language = (config.language != "auto").then(|| config.language.clone());
+    Arc::new(move |text| {
+        by_rule(
+            &text,
+            Rules {
+                fillers: rules.fillers,
+                spoken_punctuation: rules.spoken_punctuation,
+                german_commas: rules.german_commas,
+                language: language.as_deref(),
+            },
+        )
+    })
 }
 
 /// What the phone's choice shows: every downloaded model, the defaults marked - cleanup models
@@ -293,6 +331,34 @@ mod tests {
         assert_eq!(s[0].prompt.as_deref(), Some("Groq, Tauri, Anna"), "the server's terms last, where they survive the limit");
         assert_eq!(s[1].language.as_deref(), Some("en"), "the phone's own language wins");
         assert_eq!(s[1].prompt.as_deref(), Some("Tauri, Anna"));
+    }
+
+    #[test]
+    fn an_upstream_offers_its_models_and_keeps_the_rules() {
+        let (_t, d) = dirs_with(&["futo-multilingual-74"], &[]);
+        let up = crate::upstream::UpstreamConfig {
+            url: "https://inference.tinfoil.sh/v1".into(),
+            speech: "voxtral-small-24b".into(),
+            cleanup: Some("deepseek-v4-1-flash".into()),
+        };
+        let config = Config { upstream: Some(up.clone()), ..Config::with_key("abc") };
+        let h = upstream_hooks(&config, &up, "tk");
+        let ids: Vec<String> = (h.models)().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["voxtral-small-24b", "deepseek-v4-1-flash"], "the service's models, not the downloaded ones in {}", d.speech.display());
+        assert_eq!((h.tidy)("ähm hallo".into()), "Hallo");
+        assert_eq!((h.keys)().len(), 1);
+        assert!((h.engine)(Some("kimi-k3-1-pro")).is_ok(), "another model asked for gets the configured one");
+    }
+
+    #[test]
+    fn the_upstream_survives_a_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amber-server.toml");
+        let up = crate::upstream::UpstreamConfig { url: "https://inference.tinfoil.sh/v1".into(), speech: "voxtral-small-24b".into(), cleanup: None };
+        let config = Config { upstream: Some(up), ..Config::with_key("abc") };
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), config);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("tk_"), "no service key in the config");
     }
 
     struct Shared(std::sync::Arc<Seen>);

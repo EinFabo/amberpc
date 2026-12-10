@@ -38,6 +38,9 @@ pub struct Config {
     pub tunnel: bool,
     /// The tunnel's public hostname, "amber.example.com".
     pub public_host: String,
+    /// Recognition and cleanup by a service instead of the local models (`amber-server
+    /// upstream`); its API key is kept apart, in `upstream-key`.
+    pub upstream: Option<crate::upstream::UpstreamConfig>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +81,7 @@ impl Default for Config {
             rules: RulesConfig::default(),
             tunnel: false,
             public_host: String::new(),
+            upstream: None,
         }
     }
 }

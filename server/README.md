@@ -68,6 +68,8 @@ a request for a model the server does not have gets the server's default.
 | `amber-server tunnel` | whether the tunnel is on and answers through Cloudflare |
 | `amber-server tunnel setup amber.example.com` | reach the server from anywhere (see below); the token is pasted, never typed on the command line |
 | `amber-server tunnel off` | the home network only again (the token is kept) |
+| `amber-server upstream set tinfoil` | recognition and cleanup by Tinfoil with your API key, pasted (see below) |
+| `amber-server upstream` / `upstream key` / `upstream off` | its state / a new API key / the local models again |
 | `amber-server status` | settings, models, the service, and whether the server answers |
 | `amber-server logs` | the service's last lines |
 | `amber-server service install` / `uninstall` / `status` | the background service |
@@ -110,6 +112,31 @@ amber-server service install     # restart with it
 
 The server loads the model when it starts; the phone gives up on a cleanup after 12 seconds,
 so the first one right after a start may come back untidied.
+
+## Through a service: an upstream
+
+For people who should use your account with a service without holding its API key (testers,
+family): the server takes their requests with its own access keys and quotas, and hands
+recognition and cleanup to the service with your key, which never leaves this machine. No
+models are downloaded and no GPU is needed, so a small rented server does.
+
+```sh
+amber-server upstream set tinfoil          # paste the Tinfoil API key when asked
+amber-server key add Anna --per-day 300    # one key per person: lock out one, see who used what
+amber-server tunnel setup amber.example.com
+amber-server service install
+amber-server url --key Anna                # what Anna enters in Amber: Engine -> Own server
+```
+
+`upstream set tinfoil` takes Voxtral for recognition and DeepSeek V4.1 Flash for the cleanup
+(its reasoning switched off); `--speech <model>` and `--cleanup <model>|off` choose others, and
+`--url https://.../v1` any OpenAI-compatible service. A phone asking for another model gets
+these, so nobody reaches a pricier one on your bill. A dictation is two requests (recognition,
+cleanup) against the key's quota. The key is kept in `upstream-key` beside the config,
+readable only by you; `amber-server logs` shows each request with its key's name.
+
+This server sees what passes through it in plain text, and the phone checks no enclave: it
+only sees an own server. Tell the people you give a key.
 
 ## From anywhere: a Cloudflare Tunnel
 

@@ -14,6 +14,7 @@ mod service;
 mod setup;
 mod tunnel;
 mod speech;
+mod upstream;
 
 use clap::{Parser, Subcommand};
 
@@ -70,6 +71,11 @@ enum Command {
     Tunnel {
         #[command(subcommand)]
         action: Option<TunnelAction>,
+    },
+    /// Recognition and cleanup by a service (Tinfoil, or any OpenAI-compatible one) with your API key, which stays on this machine
+    Upstream {
+        #[command(subcommand)]
+        action: Option<UpstreamAction>,
     },
     /// The background service
     Service {
@@ -148,6 +154,28 @@ enum TunnelAction {
 }
 
 #[derive(Subcommand)]
+enum UpstreamAction {
+    /// Use a service; its API key is read from the input. A known one by name (tinfoil), any other by --url
+    Set {
+        /// tinfoil
+        service: Option<String>,
+        /// Any OpenAI-compatible service's address, ending in /v1
+        #[arg(long)]
+        url: Option<String>,
+        /// The speech model (default: the service's recommended one)
+        #[arg(long)]
+        speech: Option<String>,
+        /// The cleanup model, or "off" (default: the service's recommended one)
+        #[arg(long)]
+        cleanup: Option<String>,
+    },
+    /// A new API key for the service, read from the input
+    Key,
+    /// The local models again (the service's key is deleted)
+    Off,
+}
+
+#[derive(Subcommand)]
 enum ServiceAction {
     /// Start with the system (systemd user unit / Windows task at log-on)
     Install,
@@ -193,6 +221,7 @@ fn main() {
         Command::Cleanup { action } => cleanup_command(action),
         Command::Service { action } => service_command(action),
         Command::Tunnel { action } => tunnel_command(action),
+        Command::Upstream { action } => upstream_command(action),
     };
     if let Err(e) = result {
         eprintln!("amber-server: {e}");
@@ -349,6 +378,90 @@ fn tunnel_command(action: Option<TunnelAction>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn upstream_command(action: Option<UpstreamAction>) -> Result<(), String> {
+    let (path, mut config) = current()?;
+    let key_path = upstream::key_path();
+    match action {
+        None => {
+            match &config.upstream {
+                Some(up) => {
+                    println!("Upstream: {} ({})", upstream::service_name(&up.url), up.url);
+                    println!("  speech   {}", up.speech);
+                    println!("  cleanup  {}", up.cleanup.as_deref().unwrap_or("off"));
+                    let key = if upstream::load_key(&key_path).is_some() { "kept on this machine" } else { "missing - amber-server upstream key" };
+                    println!("  API key  {key}");
+                }
+                None => {
+                    println!("No upstream: recognition and cleanup run on this machine.");
+                    println!("Hand them to a service with your API key: amber-server upstream set tinfoil");
+                }
+            }
+            return Ok(());
+        }
+        Some(UpstreamAction::Off) => {
+            config.upstream = None;
+            config.save(&path)?;
+            let _ = std::fs::remove_file(&key_path);
+            restarted("The upstream is off and its key deleted.");
+            if !paths::model_ready(&paths::speech_dir(), catalog::speech_model(&config.speech)?) {
+                println!("For the local models: amber-server models add {}", config.speech);
+            }
+            return Ok(());
+        }
+        Some(UpstreamAction::Key) => {
+            if config.upstream.is_none() {
+                return Err("no upstream yet - amber-server upstream set tinfoil".into());
+            }
+            upstream::save_key(&key_path, &read_key()?)?;
+            restarted("The new key is saved.");
+            return Ok(());
+        }
+        Some(UpstreamAction::Set { service, url, speech, cleanup }) => {
+            let preset = match service.as_deref() {
+                Some(name) => Some(upstream::preset(name).ok_or_else(|| {
+                    format!("no service named {name} - known: {}; any other: --url https://.../v1 --speech <model>", upstream::PRESETS.iter().map(|p| p.name).collect::<Vec<_>>().join(", "))
+                })?),
+                None => None,
+            };
+            let url = match (url, preset) {
+                (Some(u), _) => upstream::address(&u)?,
+                (None, Some(p)) => p.url.to_string(),
+                (None, None) => return Err("which service: amber-server upstream set tinfoil, or --url https://.../v1".into()),
+            };
+            let speech = speech.or_else(|| preset.map(|p| p.speech.to_string())).ok_or("the speech model: --speech <model>")?;
+            let cleanup = match cleanup.as_deref() {
+                Some("off") => None,
+                Some(c) => Some(c.to_string()),
+                None => preset.map(|p| p.cleanup.to_string()),
+            };
+            let have_key = upstream::load_key(&key_path).is_some() && config.upstream.as_ref().is_some_and(|u| u.url == url);
+            let key = if have_key { None } else { Some(read_key()?) };
+            // A way in for the phones: an upstream server needs no setup and no model download.
+            if !config.set_up() {
+                config.keys.push(amber_core::api::AccessKey::new("default", &amber_core::api::new_key()));
+            }
+            config.upstream = Some(upstream::UpstreamConfig { url, speech, cleanup });
+            if let Some(k) = key {
+                upstream::save_key(&key_path, &k)?;
+            }
+            config.save(&path)?;
+            restarted("The upstream is set.");
+            let up = config.upstream.as_ref().expect("set above");
+            println!("Recognition: {}, cleanup: {} - via {}.", up.speech, up.cleanup.as_deref().unwrap_or("off"), upstream::service_name(&up.url));
+            println!("Keys for the phones: amber-server key add <name> --per-day 300; start it: amber-server service install");
+        }
+    }
+    Ok(())
+}
+
+/// The service's API key, pasted - never typed on the command line, where the shell keeps it.
+fn read_key() -> Result<String, String> {
+    eprintln!("Paste the service's API key and press Enter:");
+    let mut pasted = String::new();
+    std::io::stdin().read_line(&mut pasted).map_err(|e| e.to_string())?;
+    upstream::pasted_key(&pasted).ok_or_else(|| "that is no API key".to_string())
 }
 
 /// The keys are read when the server starts: restart an installed service now.

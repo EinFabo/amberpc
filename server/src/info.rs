@@ -61,6 +61,9 @@ pub fn listing(config: &Config, path: &Path) -> String {
     }
     out += &format!("  speech = {}\n", config.speech);
     out += &format!("  cleanup = {}\n", config.cleanup.as_deref().unwrap_or("off"));
+    if let Some(up) = &config.upstream {
+        out += &format!("  upstream = {} (speech {}, cleanup {}; its API key apart)\n", up.url, up.speech, up.cleanup.as_deref().unwrap_or("off"));
+    }
     for k in KEYS {
         out += &format!("  {k} = {}\n", config.get(k).unwrap_or_default());
     }
@@ -87,14 +90,21 @@ pub fn status(path: &Path) -> String {
         Err(e) => out += &format!("config   {e}\n"),
     }
     let config = config.unwrap_or_default();
-    let ready = local::model(&config.speech).is_some_and(|m| model_ready(&speech_dir(), m));
-    out += &format!("speech   {} ({})\n", config.speech, if ready { "downloaded" } else { "not downloaded" });
-    match config.cleanup.as_deref() {
-        Some(id) => {
-            let ready = local::llm_model(id).is_some_and(|m| llm_ready(&cleanup_dir(), m));
-            out += &format!("cleanup  {id} ({})\n", if ready { "downloaded" } else { "not downloaded" });
+    if let Some(up) = &config.upstream {
+        let key = if crate::upstream::load_key(&crate::upstream::key_path()).is_some() { "" } else { ", no API key - amber-server upstream key" };
+        out += &format!("upstream {} ({}{key})\n", crate::upstream::service_name(&up.url), up.url);
+        out += &format!("speech   {} via the upstream\n", up.speech);
+        out += &format!("cleanup  {}\n", up.cleanup.as_deref().map_or("off".to_string(), |c| format!("{c} via the upstream")));
+    } else {
+        let ready = local::model(&config.speech).is_some_and(|m| model_ready(&speech_dir(), m));
+        out += &format!("speech   {} ({})\n", config.speech, if ready { "downloaded" } else { "not downloaded" });
+        match config.cleanup.as_deref() {
+            Some(id) => {
+                let ready = local::llm_model(id).is_some_and(|m| llm_ready(&cleanup_dir(), m));
+                out += &format!("cleanup  {id} ({})\n", if ready { "downloaded" } else { "not downloaded" });
+            }
+            None => out += "cleanup  off\n",
         }
-        None => out += "cleanup  off\n",
     }
     out += &format!("service  {}\n", crate::service::state());
     if config.tunnel {
