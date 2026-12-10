@@ -15,7 +15,8 @@ use crate::paths::{cleanup_dir, llm_ready, model_ready, speech_dir};
 /// one (it works at home too).
 pub fn describe(config: &Config, key: &amber_core::api::AccessKey, interfaces: &[(String, IpAddr)]) -> String {
     let addresses = api::phone_addresses(interfaces);
-    let public = (config.tunnel && !config.public_host.is_empty()).then(|| api::public_url(&config.public_host));
+    // Amber's own tunnel, or another one serving this port (`config set public_host`).
+    let public = (!config.public_host.is_empty()).then(|| api::public_url(&config.public_host));
     let to_scan = public.clone().or_else(|| addresses.first().map(|(_, ip)| api::phone_url(*ip, config.port)));
     let Some(to_scan) = to_scan else {
         return "This machine has no address in a home network right now - is it connected? (Or reach it from anywhere: amber-server tunnel)".into();
@@ -109,6 +110,8 @@ pub fn status(path: &Path) -> String {
     out += &format!("service  {}\n", crate::service::state());
     if config.tunnel {
         out += &format!("tunnel   on, {} - amber-server tunnel\n", config.public_host);
+    } else if !config.public_host.is_empty() {
+        out += &format!("address  https://{} (served by another tunnel or proxy)\n", config.public_host);
     }
     let health = amber_core::engine::health(&format!("http://127.0.0.1:{}", config.port));
     out += &format!("server   {}\n", server_line(config.port, health.as_ref()));
@@ -196,8 +199,10 @@ mod tests {
         let mut c = Config::with_key("abc");
         let home = [("Ethernet".into(), "192.168.1.20".parse().unwrap())];
         assert!(!describe(&c, &c.keys[0], &home).contains("https://"));
-        c.tunnel = true;
+        // Another tunnel serving the port: its address all the same.
         c.public_host = "amber.example.com".into();
+        assert!(describe(&c, &c.keys[0], &home).contains("https://amber.example.com/v1"));
+        c.tunnel = true;
         let out = describe(&c, &c.keys[0], &home);
         assert!(out.contains("https://amber.example.com/v1"), "{out}");
         assert!(out.contains("amber://server?url=https%3A%2F%2Famber.example.com%2Fv1&key=abc"), "the link to scan: {out}");

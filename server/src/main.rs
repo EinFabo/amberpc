@@ -335,6 +335,8 @@ fn tunnel_command(action: Option<TunnelAction>) -> Result<(), String> {
         }
         Some(TunnelAction::Off) => {
             config.tunnel = false;
+            // Its address goes with it: `url` must not hand out one that no longer answers.
+            config.public_host.clear();
             config.save(&path)?;
             restarted("The tunnel is off.");
             return Ok(());

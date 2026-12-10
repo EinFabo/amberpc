@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// What `config get` and `config set` know.
 pub const KEYS: &[&str] =
-    &["port", "language", "vocabulary", "threads", "gpu", "rules.fillers", "rules.spoken_punctuation", "rules.german_commas"];
+    &["port", "language", "vocabulary", "threads", "gpu", "rules.fillers", "rules.spoken_punctuation", "rules.german_commas", "public_host"];
 
 const DEFAULT_SPEECH: &str = "futo-multilingual-244";
 
@@ -215,6 +215,7 @@ impl Config {
             "rules.fillers" => self.rules.fillers.to_string(),
             "rules.spoken_punctuation" => self.rules.spoken_punctuation.to_string(),
             "rules.german_commas" => self.rules.german_commas.to_string(),
+            "public_host" => self.public_host.clone(),
             _ => return Err(unknown(key)),
         })
     }
@@ -239,6 +240,14 @@ impl Config {
             "rules.fillers" => self.rules.fillers = switch(key, v)?,
             "rules.spoken_punctuation" => self.rules.spoken_punctuation = switch(key, v)?,
             "rules.german_commas" => self.rules.german_commas = switch(key, v)?,
+            // The address from anywhere when another tunnel or proxy serves this port.
+            "public_host" => {
+                let host = amber_core::api::public_host(v);
+                if host.is_empty() && !v.is_empty() {
+                    return Err("public_host: a hostname such as amber.example.com, or \"\" for none".into());
+                }
+                self.public_host = host;
+            }
             _ => return Err(unknown(key)),
         }
         Ok(())

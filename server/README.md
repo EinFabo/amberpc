@@ -93,6 +93,7 @@ install` restarts it (the `key` commands do so by themselves).
 | `rules.fillers` | `true` | drop "ähm", "uh" and the like |
 | `rules.spoken_punctuation` | `true` | "Komma", "new line" ... become punctuation |
 | `rules.german_commas` | `true` | commas before German subordinate clauses |
+| `public_host` | empty | the address from anywhere when another tunnel or proxy serves the port, `amber.example.com`: `url` shows it (Amber's own tunnel sets it itself) |
 
 `keys`, `speech` and `cleanup` are set by `setup`, the `key` commands, `models default` and
 `cleanup`. A 0.4.3 config's single `key` becomes the key "default", with the same secret.
